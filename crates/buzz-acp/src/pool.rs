@@ -1775,6 +1775,45 @@ pub async fn run_prompt_task(
         None => prompt_sections.iter().map(String::as_str).collect(),
     };
 
+    let mut prompt_content: Vec<serde_json::Value> = prompt_blocks
+        .iter()
+        .map(|text| serde_json::json!({ "type": "text", "text": text }))
+        .collect();
+    if let Some(batch) = batch.as_ref() {
+        let mut count = 0usize;
+        for event in &batch.events {
+            for tag in event.event.tags.iter().map(|tag| tag.as_slice()) {
+                if tag.first().map(String::as_str) != Some("imeta") || count >= 4 {
+                    continue;
+                }
+                let field = |prefix: &str| {
+                    tag.iter()
+                        .skip(1)
+                        .find_map(|part| part.strip_prefix(prefix))
+                };
+                let Some(url) = field("url ") else { continue };
+                let Some(mime) = field("m ") else { continue };
+                let Some(hash) = field("x ") else { continue };
+                let Some(size) = field("size ").and_then(|v| v.parse::<u64>().ok()) else {
+                    continue;
+                };
+                match ctx
+                    .rest_client
+                    .download_prompt_image(url, mime, hash, size)
+                    .await
+                {
+                    Ok(image) => {
+                        prompt_content.push(image);
+                        count += 1;
+                    }
+                    Err(error) => {
+                        tracing::warn!(event = %event.event.id, "unable to attach Buzz image to ACP prompt: {error}")
+                    }
+                }
+            }
+        }
+    }
+
     // When control_rx is Some (channel tasks), wrap the prompt in select! so
     // the main loop can cancel, interrupt, or rotate it. Heartbeats
     // (control_rx=None) take the simple await path — they are not controllable.
@@ -1784,9 +1823,9 @@ pub async fn run_prompt_task(
             // Heartbeat / non-cancellable path.
             tokio::select! {
                 biased;
-                result = agent.acp.session_prompt_blocks_with_idle_timeout(
+                result = agent.acp.session_prompt_content_with_idle_timeout(
                     &session_id,
-                    &prompt_blocks,
+                    &prompt_content,
                     ctx.idle_timeout,
                     ctx.max_turn_duration,
                 ) => result,
@@ -1795,9 +1834,9 @@ pub async fn run_prompt_task(
         Some(rx) => {
             tokio::select! {
                 biased;
-                result = agent.acp.session_prompt_blocks_with_idle_timeout(
+                result = agent.acp.session_prompt_content_with_idle_timeout(
                     &session_id,
-                    &prompt_blocks,
+                    &prompt_content,
                     ctx.idle_timeout,
                     ctx.max_turn_duration,
                 ) => result,

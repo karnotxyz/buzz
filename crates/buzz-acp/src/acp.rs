@@ -676,7 +676,29 @@ impl AcpClient {
         idle_timeout: std::time::Duration,
         max_duration: std::time::Duration,
     ) -> Result<StopReason, AcpError> {
-        let params = build_prompt_params(session_id, prompt_blocks);
+        let blocks: Vec<serde_json::Value> = prompt_blocks
+            .iter()
+            .map(|text| serde_json::json!({ "type": "text", "text": text }))
+            .collect();
+        self.session_prompt_content_with_idle_timeout(
+            session_id,
+            &blocks,
+            idle_timeout,
+            max_duration,
+        )
+        .await
+    }
+
+    /// Send a multimodal ACP prompt. Callers must supply protocol ContentBlock
+    /// objects; this is used by the Buzz harness to append private relay images.
+    pub async fn session_prompt_content_with_idle_timeout(
+        &mut self,
+        session_id: &str,
+        prompt: &[serde_json::Value],
+        idle_timeout: std::time::Duration,
+        max_duration: std::time::Duration,
+    ) -> Result<StopReason, AcpError> {
+        let params = serde_json::json!({ "sessionId": session_id, "prompt": prompt });
         let hard_deadline = tokio::time::Instant::now() + max_duration;
         self.current_hard_deadline = Some(hard_deadline);
 
@@ -1761,6 +1783,7 @@ impl AcpClient {
 }
 
 /// Build `session/prompt` params from one or more text content blocks.
+#[cfg(test)]
 fn build_prompt_params(session_id: &str, prompt_blocks: &[&str]) -> serde_json::Value {
     let blocks: Vec<serde_json::Value> = prompt_blocks
         .iter()

@@ -118,7 +118,7 @@ use buzz_core::kind::{
     KIND_TYPING_INDICATOR,
 };
 use futures_util::{SinkExt, StreamExt};
-use nostr::{Event, EventBuilder, Keys, Kind, RelayUrl, Tag};
+use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, RelayUrl, Tag};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -247,6 +247,86 @@ fn unix_now_secs() -> u64 {
 }
 
 impl RestClient {
+    /// Download a private Blossom image as an ACP image content block.
+    pub async fn download_prompt_image(
+        &self,
+        media_url: &str,
+        mime_type: &str,
+        sha256: &str,
+        expected_size: u64,
+    ) -> Result<serde_json::Value, RelayError> {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+
+        const MAX_PROMPT_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+        if !matches!(
+            mime_type,
+            "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+        ) {
+            return Err(RelayError::Http("unsupported prompt image MIME".into()));
+        }
+        if expected_size == 0 || expected_size > MAX_PROMPT_IMAGE_BYTES {
+            return Err(RelayError::Http("prompt image exceeds size limit".into()));
+        }
+        let media = url::Url::parse(media_url)
+            .map_err(|e| RelayError::Http(format!("invalid media URL: {e}")))?;
+        let base = url::Url::parse(&self.base_url)
+            .map_err(|e| RelayError::Http(format!("invalid relay URL: {e}")))?;
+        if media.scheme() != base.scheme()
+            || media.host_str() != base.host_str()
+            || media.port_or_known_default() != base.port_or_known_default()
+            || !media.path().starts_with("/media/")
+        {
+            return Err(RelayError::Http("media URL is outside this relay".into()));
+        }
+
+        let now = unix_now_secs();
+        let tags = vec![
+            Tag::parse(["t", "get"]).map_err(|e| RelayError::Http(e.to_string()))?,
+            Tag::parse(["expiration", &(now + 600).to_string()])
+                .map_err(|e| RelayError::Http(e.to_string()))?,
+            Tag::parse(["server", &base.authority()])
+                .map_err(|e| RelayError::Http(e.to_string()))?,
+        ];
+        let auth = EventBuilder::new(Kind::Custom(24242), "Get media")
+            .tags(tags)
+            .sign_with_keys(&self.keys)
+            .map_err(|e| RelayError::Http(format!("Blossom auth sign error: {e}")))?;
+        let auth = format!(
+            "Nostr {}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(auth.as_json().as_bytes())
+        );
+        let mut request = self.http.get(media_url).header("Authorization", auth);
+        if let Some(tag) = &self.auth_tag_json {
+            request = request.header("x-auth-tag", tag);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| RelayError::Http(format!("media download failed: {e}")))?;
+        if !response.status().is_success() {
+            return Err(RelayError::Http(format!(
+                "media download returned HTTP {}",
+                response.status()
+            )));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| RelayError::Http(format!("media body failed: {e}")))?;
+        if bytes.len() as u64 != expected_size || bytes.len() as u64 > MAX_PROMPT_IMAGE_BYTES {
+            return Err(RelayError::Http("media size did not match imeta".into()));
+        }
+        if hex::encode(Sha256::digest(&bytes)) != sha256 {
+            return Err(RelayError::Http("media hash did not match imeta".into()));
+        }
+        Ok(serde_json::json!({
+            "type": "image",
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "mimeType": mime_type,
+        }))
+    }
+
     /// Sign a NIP-98 HTTP Auth event (kind:27235) for the given method/URL/body.
     ///
     /// Returns the `Authorization: Nostr <base64>` header value (without the
