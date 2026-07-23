@@ -2166,7 +2166,8 @@ async fn tokio_main() -> Result<()> {
                                 // is already enforced by the inbound author gate
                                 // above, so the mid-turn signal fires for every
                                 // event that reaches here.
-                                let signal = mode_gate_signal(
+                                let signal = event_mode_gate_signal(
+                                    &event_for_steer,
                                     config.multiple_event_handling,
                                     &author_hex,
                                     owner_cache.get(),
@@ -2696,6 +2697,30 @@ fn mode_gate_signal(
             Some(o) if author_hex == o => Some(ControlSignal::Interrupt),
             _ => None,
         },
+    }
+}
+
+/// Resolve the per-event delivery policy before applying the process default.
+/// Slack task bridges use `buzz_delivery=queue` for ordinary follow-ups and
+/// `buzz_delivery=steer` only for an explicit `now:` request. Unknown or absent
+/// values deliberately fall back to the configured process policy.
+fn event_mode_gate_signal(
+    event: &nostr::Event,
+    handling: MultipleEventHandling,
+    author_hex: &str,
+    owner: Option<&str>,
+) -> Option<ControlSignal> {
+    let delivery = event
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
+        .find(|tag| tag.first().map(String::as_str) == Some("buzz_delivery"))
+        .and_then(|tag| tag.get(1))
+        .map(String::as_str);
+    match delivery {
+        Some("queue") => None,
+        Some("steer") => Some(ControlSignal::Steer),
+        _ => mode_gate_signal(handling, author_hex, owner),
     }
 }
 
@@ -4203,6 +4228,36 @@ mod owner_control_command_tests {
             mode_gate_signal(MultipleEventHandling::OwnerInterrupt, &owner, None).is_none(),
             "owner-interrupt must not fire when the owner is unknown"
         );
+    }
+
+    #[test]
+    fn event_delivery_tag_overrides_process_default() {
+        let keys = Keys::generate();
+        let queued = EventBuilder::new(Kind::Custom(KIND_STREAM_MESSAGE as u16), "later")
+            .tags([Tag::parse(["buzz_delivery", "queue"]).unwrap()])
+            .sign_with_keys(&keys)
+            .unwrap();
+        let steered = EventBuilder::new(Kind::Custom(KIND_STREAM_MESSAGE as u16), "now")
+            .tags([Tag::parse(["buzz_delivery", "steer"]).unwrap()])
+            .sign_with_keys(&keys)
+            .unwrap();
+        let author = "a".repeat(64);
+        assert!(event_mode_gate_signal(
+            &queued,
+            MultipleEventHandling::Steer,
+            &author,
+            Some(&author),
+        )
+        .is_none());
+        assert!(matches!(
+            event_mode_gate_signal(
+                &steered,
+                MultipleEventHandling::Queue,
+                &author,
+                Some(&author),
+            ),
+            Some(ControlSignal::Steer)
+        ));
     }
 
     #[tokio::test]
